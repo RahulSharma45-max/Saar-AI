@@ -1,3 +1,4 @@
+
 import React, { useState, useEffect } from 'react';
 import './App.css';
 
@@ -81,7 +82,7 @@ const INITIAL_DEMO_DOCS = [
       keyPoints: [
         'Finalize Gemini 2.0 integration for document extraction.',
         'Audit OCR accuracy on low-light and handwritten inputs.',
-        'Complete deployment readiness on Render and Vercel.'
+        'Complete deployment readiness on Vercel and Render.'
       ],
       improvementSuggestions: [
         'Clarity: Assign explicit owners and delivery dates for each action item.',
@@ -99,36 +100,43 @@ function App() {
   const [summaryLength, setSummaryLength] = useState('MEDIUM');
   const [isProcessing, setIsProcessing] = useState(false);
   const [processError, setProcessError] = useState(null);
-  // Carries the machine-readable error classification returned by the backend
-  // (e.g. 'GEMINI_OVERLOAD'). Stays in sync with processError.
   const [processErrorCode, setProcessErrorCode] = useState(null);
   const [result, setResult] = useState(null);
   const [secondsElapsed, setSecondsElapsed] = useState(0);
+
+  // Frontend retry state
+  const [retryCountdown, setRetryCountdown] = useState(null);
+  const [retryAttempt, setRetryAttempt] = useState(0);
 
   // Persistent Recent Documents
   const [recentDocs, setRecentDocs] = useState(() => {
     try {
       const saved = localStorage.getItem('saarai_recent_documents');
+
       if (saved) {
         return JSON.parse(saved);
       }
     } catch (e) {
       console.warn('Failed to parse saved documents from localStorage', e);
     }
+
     return INITIAL_DEMO_DOCS;
   });
 
   // Track processing elapsed seconds
   useEffect(() => {
     let interval = null;
+
     if (isProcessing) {
       setSecondsElapsed(0);
+
       interval = setInterval(() => {
-        setSecondsElapsed((prev) => prev + 1);
+        setSecondsElapsed(prev => prev + 1);
       }, 1000);
     } else {
       setSecondsElapsed(0);
     }
+
     return () => {
       if (interval) clearInterval(interval);
     };
@@ -137,59 +145,72 @@ function App() {
   // Save recent docs to localStorage
   useEffect(() => {
     try {
-      localStorage.setItem('saarai_recent_documents', JSON.stringify(recentDocs));
+      localStorage.setItem(
+        'saarai_recent_documents',
+        JSON.stringify(recentDocs)
+      );
     } catch (e) {
       console.warn('Failed to save documents to localStorage', e);
     }
   }, [recentDocs]);
 
   const ALLOWED_TYPES = [
-    'application/pdf', 
-    'image/png', 
-    'image/jpeg', 
+    'application/pdf',
+    'image/png',
+    'image/jpeg',
     'image/jpg'
   ];
+
   const MAX_FILE_SIZE_MB = 10;
 
-  const handleFileChosen = (file) => {
+  const handleFileChosen = file => {
     if (!file) return;
 
     setErrorMessage(null);
     setProcessError(null);
     setProcessErrorCode(null);
 
-    const fileNameLower = file.name ? file.name.toLowerCase() : '';
-    const isAllowedExt = fileNameLower.endsWith('.pdf') || 
-                         fileNameLower.endsWith('.png') || 
-                         fileNameLower.endsWith('.jpg') || 
-                         fileNameLower.endsWith('.jpeg');
+    const fileNameLower = file.name
+      ? file.name.toLowerCase()
+      : '';
 
-    const isAllowedType = ALLOWED_TYPES.includes(file.type) || isAllowedExt;
+    const isAllowedExt =
+      fileNameLower.endsWith('.pdf') ||
+      fileNameLower.endsWith('.png') ||
+      fileNameLower.endsWith('.jpg') ||
+      fileNameLower.endsWith('.jpeg');
+
+    const isAllowedType =
+      ALLOWED_TYPES.includes(file.type) || isAllowedExt;
 
     if (!isAllowedType) {
-      setErrorMessage('Unsupported file format. Please upload a PDF or image (PNG, JPG, JPEG).');
+      setErrorMessage(
+        'Unsupported file format. Please upload a PDF or image (PNG, JPG, JPEG).'
+      );
       return;
     }
 
     if (file.size > MAX_FILE_SIZE_MB * 1024 * 1024) {
-      setErrorMessage(`File is too large (${formatFileSize(file.size)}). Maximum permitted size is ${MAX_FILE_SIZE_MB} MB.`);
+      setErrorMessage(
+        `File is too large (${formatFileSize(file.size)}). Maximum permitted size is ${MAX_FILE_SIZE_MB} MB.`
+      );
       return;
     }
 
     setSelectedFile(file);
-    // Keep any previous result or clear? Per prompt: "Initially, hide the results section or display it only when appropriate. After successful processing, render the actual result below upload section."
     setResult(null);
   };
 
-  const handleDrop = (e) => {
+  const handleDrop = e => {
     e.preventDefault();
     setIsDragging(false);
+
     if (e.dataTransfer.files && e.dataTransfer.files[0]) {
       handleFileChosen(e.dataTransfer.files[0]);
     }
   };
 
-  const handleDragOver = (e) => {
+  const handleDragOver = e => {
     e.preventDefault();
     setIsDragging(true);
   };
@@ -198,10 +219,13 @@ function App() {
     setIsDragging(false);
   };
 
-  const formatFileSize = (bytes) => {
+  const formatFileSize = bytes => {
     if (!bytes || bytes === 0) return '0 B';
     if (bytes < 1024) return `${bytes} B`;
-    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    if (bytes < 1024 * 1024) {
+      return `${(bytes / 1024).toFixed(1)} KB`;
+    }
+
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   };
 
@@ -210,81 +234,160 @@ function App() {
     setErrorMessage(null);
     setProcessError(null);
     setProcessErrorCode(null);
+    setRetryCountdown(null);
+    setRetryAttempt(0);
   };
 
+  // Process document with automatic Gemini overload retries
   const handleProcessDocument = async () => {
     if (!selectedFile || isProcessing) return;
 
     setIsProcessing(true);
     setProcessError(null);
+    setProcessErrorCode(null);
     setResult(null);
+    setRetryCountdown(null);
+    setRetryAttempt(0);
 
-    const formData = new FormData();
-    formData.append('file', selectedFile);
-    formData.append('summaryLength', summaryLength);
+    const API_URL = (
+      import.meta.env.VITE_API_URL || 'http://localhost:8080'
+    ).replace(/\/+$/, '');
 
     try {
-      const API_URL = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '');
+      // Maximum 3 total attempts:
+      // Attempt 1: initial request
+      // Attempt 2: retry after 1 second
+      // Attempt 3: retry after 2 seconds
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        setRetryAttempt(attempt);
+        setRetryCountdown(null);
 
-      const response = await fetch(`${API_URL}/api/documents/process`, {
-        method: 'POST',
-        body: formData,
-      });
+        const formData = new FormData();
+        formData.append('file', selectedFile);
+        formData.append('summaryLength', summaryLength);
 
-      const data = await response.json();
+        const response = await fetch(
+          `${API_URL}/api/documents/process`,
+          {
+            method: 'POST',
+            body: formData
+          }
+        );
 
-      if (!response.ok) {
-        // Read the machine-readable errorCode if the backend provided one.
-        // Only tag GEMINI_OVERLOAD when the backend explicitly says so;
-        // other 503s and unrelated server errors keep a null code.
-        const errorCode = data.errorCode === 'GEMINI_OVERLOAD' ? 'GEMINI_OVERLOAD' : null;
-        setProcessErrorCode(errorCode);
-        setProcessError(data.error || 'The server returned an error while processing the document. Please try again.');
+        let data = {};
+
+        try {
+          data = await response.json();
+        } catch {
+          data = {};
+        }
+
+        if (!response.ok) {
+          const isGeminiOverload =
+            data.errorCode === 'GEMINI_OVERLOAD';
+
+          // Retry only Gemini overload errors
+          if (isGeminiOverload && attempt < 3) {
+            console.warn(
+              `Gemini overload. Retrying after ${attempt} second(s).`
+            );
+
+            for (
+              let remaining = attempt;
+              remaining > 0;
+              remaining--
+            ) {
+              setRetryCountdown(remaining);
+
+              await new Promise(resolve =>
+                setTimeout(resolve, 1000)
+              );
+            }
+
+            setRetryCountdown(null);
+            continue;
+          }
+
+          setProcessErrorCode(
+            isGeminiOverload ? 'GEMINI_OVERLOAD' : null
+          );
+
+          setProcessError(
+            isGeminiOverload
+              ? 'The current AI model is experiencing high demand. Please try again in a few minutes. 😊'
+              : data.error ||
+                'The server returned an error while processing the document. Please try again.'
+          );
+
+          return;
+        }
+
+        // Successful analysis result
+        setResult(data);
+
+        // Add to recent documents
+        const isPdf = selectedFile.name
+          .toLowerCase()
+          .endsWith('.pdf');
+
+        const newDocEntry = {
+          id: `doc-${Date.now()}`,
+          fileName: data.fileName || selectedFile.name,
+          fileType: isPdf ? 'PDF Document' : 'Image • OCR',
+          pageCount: data.pageCount || (isPdf ? 1 : null),
+          status: 'Completed',
+          summaryLength: data.summaryLength || summaryLength,
+          timestamp: 'Just now',
+          data: data
+        };
+
+        setRecentDocs(prev => [
+          newDocEntry,
+          ...prev.filter(d => d.fileName !== newDocEntry.fileName)
+        ]);
+
+        // Scroll to result smoothly
+        setTimeout(() => {
+          const resultSection =
+            document.getElementById('results-section');
+
+          if (resultSection) {
+            resultSection.scrollIntoView({
+              behavior: 'smooth'
+            });
+          }
+        }, 150);
+
         return;
       }
-
-      // Successful analysis result
-      setResult(data);
-
-      // Add to recent documents
-      const isPdf = selectedFile.name.toLowerCase().endsWith('.pdf');
-      const newDocEntry = {
-        id: `doc-${Date.now()}`,
-        fileName: data.fileName || selectedFile.name,
-        fileType: isPdf ? 'PDF Document' : 'Image • OCR',
-        pageCount: data.pageCount || (isPdf ? 1 : null),
-        status: 'Completed',
-        summaryLength: data.summaryLength || summaryLength,
-        timestamp: 'Just now',
-        data: data,
-      };
-
-      setRecentDocs(prev => [newDocEntry, ...prev.filter(d => d.fileName !== newDocEntry.fileName)]);
-
-      // Scroll to result smoothly
-      setTimeout(() => {
-        const resultSection = document.getElementById('results-section');
-        if (resultSection) {
-          resultSection.scrollIntoView({ behavior: 'smooth' });
-        }
-      }, 150);
-
     } catch (err) {
-      // Network-level failure — no errorCode applies here.
+      // Network-level failure
+      console.error('Document processing request failed:', err);
+
       setProcessErrorCode(null);
-      setProcessError('Could not process the document. Please check your network connection and verify that the backend API is online.');
+
+      setProcessError(
+        'Could not process the document. Please check your network connection and verify that the backend API is online.'
+      );
     } finally {
       setIsProcessing(false);
+      setRetryCountdown(null);
+      setRetryAttempt(0);
     }
   };
 
-  const handleSelectRecentDoc = (doc) => {
+  const handleSelectRecentDoc = doc => {
     if (doc.data) {
       setResult(doc.data);
+
       setTimeout(() => {
-        const resultSection = document.getElementById('results-section');
+        const resultSection =
+          document.getElementById('results-section');
+
         if (resultSection) {
-          resultSection.scrollIntoView({ behavior: 'smooth' });
+          resultSection.scrollIntoView({
+            behavior: 'smooth'
+          });
         }
       }, 100);
     }
@@ -292,24 +395,25 @@ function App() {
 
   return (
     <div className="app-viewport">
-      {/* 
-        4. Processing Animation — Important:
-        Full-screen processing overlay blocking mouse & keyboard interaction
-        Active for the entire duration of the actual document-processing request.
-      */}
+
+      {/* Processing Animation */}
       {isProcessing && (
-        <ProcessingOverlay 
+        <ProcessingOverlay
           fileName={selectedFile?.name}
           secondsElapsed={secondsElapsed}
+          retryCountdown={retryCountdown}
+          retryAttempt={retryAttempt}
         />
       )}
 
       {/* Main Single-Column Clean Container */}
       <div className="app-centered-container">
-        {/* 2. Header with existing project name 'SaarAI' */}
+
+        {/* Header */}
         <Header />
 
         <main className="main-content-flow">
+
           {/* Error Banner if processing failed */}
           {processError && (
             <ErrorState
@@ -323,7 +427,7 @@ function App() {
             />
           )}
 
-          {/* 3. Main Upload Section & Process Document button */}
+          {/* Main Upload Section */}
           <UploadCard
             selectedFile={selectedFile}
             isDragging={isDragging}
@@ -340,10 +444,7 @@ function App() {
             formatFileSize={formatFileSize}
           />
 
-          {/* 
-            5. Results Section:
-            Rendered below the upload section and submit button after successful processing.
-          */}
+          {/* Results Section */}
           {result && !result.error && (
             <DocumentResult
               result={result}
@@ -354,19 +455,21 @@ function App() {
             />
           )}
 
-          {/* Recent documents library below results */}
+          {/* Recent documents library */}
           <RecentDocuments
             documents={recentDocs}
             onSelectDocument={handleSelectRecentDoc}
           />
+
         </main>
 
-        {/* Minimal Footer */}
+        {/* Footer */}
         <footer className="saar-footer">
           <p className="footer-text">
             SaarAI Document Processing • Powered by Apache PDFBox, Tess4J OCR & Gemini
           </p>
         </footer>
+
       </div>
     </div>
   );
